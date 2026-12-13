@@ -21,6 +21,19 @@ function lockBody(pid) {
   return JSON.stringify({ pid, identity: 'x', acquiredAt: new Date().toISOString() }, null, 2) + '\n';
 }
 
+// Run fn with fs functions replaced (hooks map name -> real => replacement).
+function withFs(hooks, fn) {
+  const real = Object.fromEntries(Object.keys(hooks).map((n) => [n, fs[n]]));
+  for (const [n, make] of Object.entries(hooks)) fs[n] = make(real[n]);
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    Object.assign(fs, real);
+    syncBuiltinESMExports();
+  }
+}
+
 describe('stale lock recovery', () => {
   let root;
   const realKill = process.kill;
@@ -90,34 +103,78 @@ describe('stale lock recovery', () => {
     assert.equal(existsSync(file), false);
   });
 
-  it('a steal claim is never visible without the pid of its thief', () => {
+  it('a steal claim is born only by linking a file that already holds the pid', () => {
     const { lockRoot, id, file } = setup();
     acquireLocks([id], { lockRoot }).release();
     writeFileSync(file, lockBody(deadPid()));
-    // Before every fs call the lock makes, look at the claims on disk: an empty
-    // one would have to be judged by age, and a thief suspended for that long
-    // would be taken for dead while it still works on the lock.
-    const seen = [];
-    const names = ['openSync', 'writeSync', 'closeSync', 'linkSync', 'writeFileSync', 'unlinkSync', 'readFileSync', 'readdirSync'];
-    const real = Object.fromEntries(names.map((n) => [n, fs[n]]));
-    const look = () => {
-      for (const name of real.readdirSync(lockRoot)) {
-        if (!name.endsWith('.steal')) continue;
-        try { seen.push(real.readFileSync(join(lockRoot, name), 'utf8')); } catch { /* gone */ }
-      }
+    // Any other way to create the claim has a window where it exists empty, and
+    // a thief stalled in that window would be taken for dead by the others.
+    const creators = ['openSync', 'writeFileSync', 'appendFileSync', 'copyFileSync', 'renameSync', 'symlinkSync', 'cpSync', 'createWriteStream'];
+    const direct = [];
+    const linked = [];
+    const hooks = Object.fromEntries(creators.map((n) => [n, (real) => (...args) => {
+      if (args.some((a) => typeof a === 'string' && a.endsWith('.steal'))) direct.push(n);
+      return real(...args);
+    }]));
+    hooks.linkSync = (real) => (src, dst) => {
+      if (String(dst).endsWith('.steal')) linked.push(fs.readFileSync(src, 'utf8'));
+      return real(src, dst);
     };
-    for (const n of names) fs[n] = (...args) => { look(); return real[n](...args); };
-    syncBuiltinESMExports();
-    let locks;
-    try {
-      locks = acquireLocks([id], { lockRoot, timeoutMs: 2000 });
-    } finally {
-      Object.assign(fs, real);
-      syncBuiltinESMExports();
-    }
+    const locks = withFs(hooks, () => acquireLocks([id], { lockRoot, timeoutMs: 2000 }));
     locks.release();
-    assert.ok(seen.length > 0, 'the steal went through a claim');
-    assert.deepEqual([...new Set(seen)], [String(process.pid)]);
+    assert.deepEqual(direct, []);
+    assert.deepEqual(linked, [String(process.pid)]);
+  });
+
+  it('a temp file whose write fails is removed', () => {
+    const { lockRoot, id, file } = setup();
+    acquireLocks([id], { lockRoot }).release();
+    writeFileSync(file, lockBody(deadPid()));
+    // The disk fills up after each private file is created.
+    const enospc = () => Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    assert.throws(() => withFs({
+      writeFileSync: (real) => (path, data, opts) => {
+        if (!String(path).startsWith(lockRoot)) return real(path, data, opts);
+        real(path, '', opts);
+        throw enospc();
+      },
+    }, () => acquireLocks([id], { lockRoot, timeoutMs: 200, pollMs: 10 })));
+    assert.deepEqual(readdirSync(lockRoot).filter((n) => n.endsWith('.tmp')), []);
+  });
+
+  it('a short write never leaves a lock that its own release refuses', () => {
+    const { lockRoot, id } = setup();
+    // Every write to a lock file silently drops its last byte.
+    const short = (data) => (typeof data === 'string' ? data.slice(0, -1) : data);
+    try {
+      withFs({
+        writeSync: (real) => (fd, data, ...rest) => real(fd, short(data), ...rest),
+        writeFileSync: (real) => (path, data, opts) => real(path, String(path).startsWith(lockRoot) ? short(data) : data, opts),
+      }, () => acquireLocks([id], { lockRoot, timeoutMs: 200 })).release();
+    } catch { /* refusing to hold a lock it could not write whole is fine */ }
+    const locks = acquireLocks([id], { lockRoot, timeoutMs: 300 });
+    locks.release();
+    assert.deepEqual(readdirSync(lockRoot), []);
+  });
+
+  it('a holder that dies while creating the lock does not block the others', () => {
+    const { lockRoot, id } = setup();
+    // The child is killed right after the first file it creates under lockRoot
+    // appears, before anything is written into it.
+    const child = `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+      const die = () => process.kill(process.pid, 'SIGKILL');
+      const rfs = fs.writeFileSync;
+      fs.writeSync = () => die();
+      fs.writeFileSync = (p, d, o) => { rfs(p, '', o); die(); };
+      syncBuiltinESMExports();
+      const { acquireLocks } = await import(${JSON.stringify(new URL('../src/lock.js', import.meta.url).href)});
+      acquireLocks([${JSON.stringify(id)}], { lockRoot: ${JSON.stringify(lockRoot)} });`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', child]);
+    assert.equal(r.signal, 'SIGKILL');
+    assert.ok(readdirSync(lockRoot).length > 0, 'the child left a file behind');
+    const locks = acquireLocks([id], { lockRoot, timeoutMs: 2000 });
+    locks.release();
+    assert.deepEqual(readdirSync(lockRoot), []);
   });
 
   it('release sweeps claims and temp files that crashed thieves left', () => {

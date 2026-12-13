@@ -7,9 +7,6 @@
  * Release: reverse order. No late acquisition after the first mutation.
  */
 import {
-  openSync,
-  closeSync,
-  writeSync,
   readFileSync,
   unlinkSync,
   mkdirSync,
@@ -18,7 +15,6 @@ import {
   rmdirSync,
   writeFileSync,
   linkSync,
-  constants,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
@@ -92,18 +88,24 @@ export function stealClaimFile(file, raw, k) {
 }
 
 /**
- * Create `claim` holding our pid, or throw EEXIST. The pid is written to a
- * private temp file first and published by link(), so a claim is never seen
- * without its pid (an empty claim would have to be judged by age, and a thief
- * merely suspended for that long would be taken for dead).
+ * Create `target` holding exactly `body`, or throw (EEXIST when it exists).
+ * The body is written to a private temp file first and published by link(),
+ * so `target` is never seen empty or partial: a lock or steal claim whose
+ * writer died or stalled mid-write would otherwise have to be judged by age.
+ * The temp file is removed on every exit.
  */
-function publishClaim(file, claim) {
+function publishComplete(file, target, body) {
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmp, String(process.pid), { flag: 'wx', mode: 0o644 });
   try {
-    linkSync(tmp, claim);
+    writeFileSync(tmp, body, { flag: 'wx', mode: 0o644 });
+    if (readFileSync(tmp, 'utf8') !== body) {
+      const e = new Error(`Short write publishing ${target}`);
+      e.code = 'EIO';
+      throw e;
+    }
+    linkSync(tmp, target);
   } finally {
-    try { unlinkSync(tmp); } catch { /* ignore */ }
+    try { unlinkSync(tmp); } catch { /* never created */ }
   }
 }
 
@@ -167,7 +169,7 @@ function stealIfStale(file) {
   for (let k = 1; own === null; k++) {
     const claim = stealClaimFile(file, raw, k);
     try {
-      publishClaim(file, claim);
+      publishComplete(file, claim, String(process.pid));
       own = claim;
     } catch (err) {
       if (err.code !== 'EEXIST' || !claimantIsDead(claim)) return false;
@@ -249,12 +251,7 @@ export function acquireLocks(identities, opts = {}) {
             identity,
             acquiredAt: new Date().toISOString(),
           }, null, 2) + '\n';
-          const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o644);
-          try {
-            writeSync(fd, body);
-          } finally {
-            closeSync(fd);
-          }
+          publishComplete(file, file, body);
           held.push(identity);
           written.set(identity, body);
           break;
@@ -264,8 +261,8 @@ export function acquireLocks(identities, opts = {}) {
             continue;
           }
           if (err.code !== 'EEXIST') throw err;
-          // Stale lock recovery: dead PID → steal. Never unlink on parse failure
-          // alone — a concurrent holder may still be writing the lock payload.
+          // Stale lock recovery: dead PID → steal. A lock is born complete, so
+          // one that does not parse is not ours to judge: never unlink it.
           if (stealIfStale(file)) continue;
           if (Date.now() - started > timeoutMs) {
             release();
