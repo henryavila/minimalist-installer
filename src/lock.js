@@ -16,7 +16,8 @@ import {
   existsSync,
   readdirSync,
   rmdirSync,
-  statSync,
+  writeFileSync,
+  linkSync,
   constants,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -70,9 +71,6 @@ function isPidAlive(pid) {
   }
 }
 
-/** A steal claim left empty this long belongs to a thief that died writing it. */
-const STALE_CLAIM_MS = 10_000;
-
 /** Lock bytes whose holder is gone: parsed, with a pid, and that pid dead. */
 function holderIsDead(raw) {
   if (raw.trim().length === 0) return false;
@@ -80,23 +78,64 @@ function holderIsDead(raw) {
   return Number.isInteger(meta.pid) && !isPidAlive(meta.pid);
 }
 
+/** Generation of a lock: its exact bytes, unique per acquisition (pid + nonce). */
+function lockGeneration(raw) {
+  return createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+}
+
 /**
  * Path of the k-th steal claim on the lock generation `raw` held at `file`.
  * Exported for tests only.
  */
 export function stealClaimFile(file, raw, k) {
-  const generation = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
-  return `${file}.${generation}.${k}.steal`;
+  return `${file}.${lockGeneration(raw)}.${k}.steal`;
 }
 
-/** True when the thief that made `claim` is gone (dead pid, or never wrote it). */
+/**
+ * Create `claim` holding our pid, or throw EEXIST. The pid is written to a
+ * private temp file first and published by link(), so a claim is never seen
+ * without its pid (an empty claim would have to be judged by age, and a thief
+ * merely suspended for that long would be taken for dead).
+ */
+function publishClaim(file, claim) {
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmp, String(process.pid), { flag: 'wx', mode: 0o644 });
+  try {
+    linkSync(tmp, claim);
+  } finally {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+/** True when the thief that published `claim` is dead. */
 function claimantIsDead(claim) {
   try {
-    const raw = readFileSync(claim, 'utf8');
-    if (raw.length > 0) return !isPidAlive(Number(raw));
-    return Date.now() - statSync(claim).mtimeMs > STALE_CLAIM_MS;
+    return !isPidAlive(Number(readFileSync(claim, 'utf8')));
   } catch {
     return false; // removed meanwhile: retry later
+  }
+}
+
+/**
+ * Remove what crashed thieves left next to the lock `file`, whose current bytes
+ * are `raw` (we hold it): claims on any other generation, since a generation
+ * off the path never comes back, and temp files of dead processes.
+ */
+function sweepLeftovers(file, raw) {
+  const dir = dirname(file);
+  const base = file.slice(dir.length + 1);
+  const current = lockGeneration(raw);
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (!name.startsWith(`${base}.`)) continue;
+    const parts = name.slice(base.length + 1).split('.');
+    const garbage =
+      (parts.length === 3 && parts[2] === 'steal' && parts[0] !== current) ||
+      (parts.length === 3 && parts[2] === 'tmp' && !isPidAlive(Number(parts[0])));
+    if (garbage) {
+      try { unlinkSync(join(dir, name)); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -111,7 +150,8 @@ function claimantIsDead(claim) {
  * the bytes are the ones it judged dead. Nobody can change the path between
  * that re-read and the unlink: the dead holder cannot release, creators use
  * O_EXCL, and other thieves wait for the claim. The claims are removed once
- * the generation is off the path, since it can never come back.
+ * the generation is off the path, since it can never come back; those a
+ * crashed thief left are swept by the next holder's release.
  */
 function stealIfStale(file) {
   let raw;
@@ -127,8 +167,7 @@ function stealIfStale(file) {
   for (let k = 1; own === null; k++) {
     const claim = stealClaimFile(file, raw, k);
     try {
-      const fd = openSync(claim, 'wx', 0o644);
-      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+      publishClaim(file, claim);
       own = claim;
     } catch (err) {
       if (err.code !== 'EEXIST' || !claimantIsDead(claim)) return false;
@@ -188,7 +227,10 @@ export function acquireLocks(identities, opts = {}) {
       const file = join(lockRoot, lockFileName(id));
       try {
         // Only our own acquisition's bytes: anything else is another holder's.
-        if (readFileSync(file, 'utf8') === written.get(id)) unlinkSync(file);
+        if (readFileSync(file, 'utf8') === written.get(id)) {
+          sweepLeftovers(file, written.get(id));
+          unlinkSync(file);
+        }
       } catch { /* gone */ }
     }
     held.length = 0;

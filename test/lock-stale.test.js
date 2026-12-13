@@ -1,6 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync, utimesSync } from 'node:fs';
+import fs, { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -89,21 +90,48 @@ describe('stale lock recovery', () => {
     assert.equal(existsSync(file), false);
   });
 
-  it('an empty steal claim counts as dead only once it is old', () => {
+  it('a steal claim is never visible without the pid of its thief', () => {
     const { lockRoot, id, file } = setup();
     acquireLocks([id], { lockRoot }).release();
-    const dead = lockBody(deadPid());
-    writeFileSync(file, dead);
-    const claim = claimFile(file, dead, 1);
-    writeFileSync(claim, '');
-    // Fresh: its thief may still be writing its pid.
-    assert.throws(() => acquireLocks([id], { lockRoot, timeoutMs: 100, pollMs: 10 }), { code: 'LOCK_TIMEOUT' });
-    assert.equal(readFileSync(file, 'utf8'), dead);
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(claim, old, old);
-    const locks = acquireLocks([id], { lockRoot, timeoutMs: 2000 });
-    assert.deepEqual(readdirSync(lockRoot), [lockFileName(id)]);
+    writeFileSync(file, lockBody(deadPid()));
+    // Before every fs call the lock makes, look at the claims on disk: an empty
+    // one would have to be judged by age, and a thief suspended for that long
+    // would be taken for dead while it still works on the lock.
+    const seen = [];
+    const names = ['openSync', 'writeSync', 'closeSync', 'linkSync', 'writeFileSync', 'unlinkSync', 'readFileSync', 'readdirSync'];
+    const real = Object.fromEntries(names.map((n) => [n, fs[n]]));
+    const look = () => {
+      for (const name of real.readdirSync(lockRoot)) {
+        if (!name.endsWith('.steal')) continue;
+        try { seen.push(real.readFileSync(join(lockRoot, name), 'utf8')); } catch { /* gone */ }
+      }
+    };
+    for (const n of names) fs[n] = (...args) => { look(); return real[n](...args); };
+    syncBuiltinESMExports();
+    let locks;
+    try {
+      locks = acquireLocks([id], { lockRoot, timeoutMs: 2000 });
+    } finally {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    }
     locks.release();
+    assert.ok(seen.length > 0, 'the steal went through a claim');
+    assert.deepEqual([...new Set(seen)], [String(process.pid)]);
+  });
+
+  it('release sweeps claims and temp files that crashed thieves left', () => {
+    const { lockRoot, id, file } = setup();
+    acquireLocks([id], { lockRoot }).release();
+    // Thieves that died after removing older generations, before their cleanup.
+    const leftovers = [1, 2, 3].map((k) => claimFile(file, lockBody(deadPid()), k));
+    for (const claim of leftovers) writeFileSync(claim, String(deadPid()));
+    const deadTmp = `${file}.${deadPid()}.0badc0de.tmp`;
+    const liveTmp = `${file}.${process.ppid}.0badc0de.tmp`;
+    writeFileSync(deadTmp, String(deadPid()));
+    writeFileSync(liveTmp, String(process.ppid));
+    acquireLocks([id], { lockRoot }).release();
+    assert.deepEqual(readdirSync(lockRoot), [liveTmp.slice(lockRoot.length + 1)]);
   });
 
   it('release leaves a lock taken by another acquisition of the same pid', () => {
