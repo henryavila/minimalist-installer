@@ -16,9 +16,11 @@ import {
   existsSync,
   readdirSync,
   rmdirSync,
+  renameSync,
+  linkSync,
   constants,
 } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -70,6 +72,46 @@ function isPidAlive(pid) {
 }
 
 /**
+ * Remove the lock at `file` when its holder is dead; true when it was removed.
+ *
+ * The pid check runs after the read, so a holder alive at the read may have
+ * released and exited before the check, and a new live holder may own the path
+ * by then: unlinking the path would drop that live lock and let two processes
+ * hold it at once (lost registry updates under load). So the path is taken
+ * only while it still holds the exact bytes that were read, and it is captured
+ * by an atomic rename, so two waiters stealing the same dead lock cannot both
+ * remove it; a live lock captured by mistake is put back.
+ */
+function stealIfStale(file) {
+  let raw;
+  try {
+    raw = readFileSync(file, 'utf8');
+    if (raw.trim().length === 0) return false;
+    const meta = JSON.parse(raw);
+    if (!Number.isInteger(meta.pid) || isPidAlive(meta.pid)) return false;
+    if (readFileSync(file, 'utf8') !== raw) return false;
+  } catch {
+    // Unreadable/partial lock, or gone: wait; do not steal.
+    return false;
+  }
+  const grave = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
+  try {
+    renameSync(file, grave);
+  } catch {
+    return false;
+  }
+  let captured = null;
+  try { captured = readFileSync(grave, 'utf8'); } catch { /* ignore */ }
+  if (captured !== raw) {
+    // Another waiter stole the dead lock and a live holder took the path:
+    // give the path back to it, unless someone has already created it again.
+    try { linkSync(grave, file); } catch { /* ignore */ }
+  }
+  try { unlinkSync(grave); } catch { /* ignore */ }
+  return captured === raw;
+}
+
+/**
  * Acquire exclusive locks for the given resource identities.
  * @param {string[]} identities
  * @param {{ lockRoot?: string, timeoutMs?: number, pollMs?: number }} [opts]
@@ -97,7 +139,8 @@ export function acquireLocks(identities, opts = {}) {
         const meta = JSON.parse(raw);
         if (meta.pid === process.pid) unlinkSync(file);
       } catch {
-        try { unlinkSync(file); } catch { /* ignore */ }
+        // Gone, or not ours: our own lock was written whole before we held it,
+        // so an empty or partial file is another holder's, still being written.
       }
     }
     held.length = 0;
@@ -129,18 +172,7 @@ export function acquireLocks(identities, opts = {}) {
           if (err.code !== 'EEXIST') throw err;
           // Stale lock recovery: dead PID → steal. Never unlink on parse failure
           // alone — a concurrent holder may still be writing the lock payload.
-          try {
-            const raw = readFileSync(file, 'utf8');
-            if (raw.trim().length > 0) {
-              const meta = JSON.parse(raw);
-              if (Number.isInteger(meta.pid) && !isPidAlive(meta.pid)) {
-                unlinkSync(file);
-                continue;
-              }
-            }
-          } catch {
-            // Unreadable/partial lock: wait; do not steal.
-          }
+          if (stealIfStale(file)) continue;
           if (Date.now() - started > timeoutMs) {
             release();
             const e = new Error(`Timeout acquiring lock for ${identity}`);
