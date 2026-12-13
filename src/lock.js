@@ -16,8 +16,7 @@ import {
   existsSync,
   readdirSync,
   rmdirSync,
-  renameSync,
-  linkSync,
+  statSync,
   constants,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -71,44 +70,95 @@ function isPidAlive(pid) {
   }
 }
 
+/** A steal claim left empty this long belongs to a thief that died writing it. */
+const STALE_CLAIM_MS = 10_000;
+
+/** Lock bytes whose holder is gone: parsed, with a pid, and that pid dead. */
+function holderIsDead(raw) {
+  if (raw.trim().length === 0) return false;
+  const meta = JSON.parse(raw);
+  return Number.isInteger(meta.pid) && !isPidAlive(meta.pid);
+}
+
+/**
+ * Path of the k-th steal claim on the lock generation `raw` held at `file`.
+ * Exported for tests only.
+ */
+export function stealClaimFile(file, raw, k) {
+  const generation = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+  return `${file}.${generation}.${k}.steal`;
+}
+
+/** True when the thief that made `claim` is gone (dead pid, or never wrote it). */
+function claimantIsDead(claim) {
+  try {
+    const raw = readFileSync(claim, 'utf8');
+    if (raw.length > 0) return !isPidAlive(Number(raw));
+    return Date.now() - statSync(claim).mtimeMs > STALE_CLAIM_MS;
+  } catch {
+    return false; // removed meanwhile: retry later
+  }
+}
+
 /**
  * Remove the lock at `file` when its holder is dead; true when it was removed.
  *
- * The pid check runs after the read, so a holder alive at the read may have
- * released and exited before the check, and a new live holder may own the path
- * by then: unlinking the path would drop that live lock and let two processes
- * hold it at once (lost registry updates under load). So the path is taken
- * only while it still holds the exact bytes that were read, and it is captured
- * by an atomic rename, so two waiters stealing the same dead lock cannot both
- * remove it; a live lock captured by mistake is put back.
+ * A lock that may be live is never moved or removed. Thieves of one lock
+ * generation (its exact bytes, unique by pid + nonce) are serialized by claim
+ * files created with O_EXCL: claim k+1 is taken only when the owner of claim k
+ * is dead, so one live thief at most works on a generation while it is on the
+ * path. Inside its claim the thief re-reads the lock and unlinks it only if
+ * the bytes are the ones it judged dead. Nobody can change the path between
+ * that re-read and the unlink: the dead holder cannot release, creators use
+ * O_EXCL, and other thieves wait for the claim. The claims are removed once
+ * the generation is off the path, since it can never come back.
  */
 function stealIfStale(file) {
   let raw;
   try {
     raw = readFileSync(file, 'utf8');
-    if (raw.trim().length === 0) return false;
-    const meta = JSON.parse(raw);
-    if (!Number.isInteger(meta.pid) || isPidAlive(meta.pid)) return false;
-    if (readFileSync(file, 'utf8') !== raw) return false;
+    if (!holderIsDead(raw)) return false;
   } catch {
     // Unreadable/partial lock, or gone: wait; do not steal.
     return false;
   }
-  const grave = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
-  try {
-    renameSync(file, grave);
-  } catch {
+  const claims = [];
+  let own = null;
+  for (let k = 1; own === null; k++) {
+    const claim = stealClaimFile(file, raw, k);
+    try {
+      const fd = openSync(claim, 'wx', 0o644);
+      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+      own = claim;
+    } catch (err) {
+      if (err.code !== 'EEXIST' || !claimantIsDead(claim)) return false;
+    }
+    claims.push(claim);
+  }
+  let current = null;
+  let readable = true;
+  try { current = readFileSync(file, 'utf8'); } catch (err) { readable = err.code === 'ENOENT'; }
+  if (!readable) {
+    // Cannot tell whether the generation is still there: give up our claim only.
+    try { unlinkSync(own); } catch { /* ignore */ }
     return false;
   }
-  let captured = null;
-  try { captured = readFileSync(grave, 'utf8'); } catch { /* ignore */ }
-  if (captured !== raw) {
-    // Another waiter stole the dead lock and a live holder took the path:
-    // give the path back to it, unless someone has already created it again.
-    try { linkSync(grave, file); } catch { /* ignore */ }
+  let stolen = false;
+  if (current === raw) {
+    try {
+      unlinkSync(file);
+      stolen = true;
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        try { unlinkSync(own); } catch { /* ignore */ }
+        return false;
+      }
+    }
   }
-  try { unlinkSync(grave); } catch { /* ignore */ }
-  return captured === raw;
+  for (const claim of claims) {
+    try { unlinkSync(claim); } catch { /* ignore */ }
+  }
+  return stolen;
 }
 
 /**
@@ -129,21 +179,20 @@ export function acquireLocks(identities, opts = {}) {
 
   /** @type {string[]} */
   const held = [];
+  /** Bytes written for each held identity; a nonce makes them unique per acquisition. */
+  const written = new Map();
   const started = Date.now();
 
   const release = () => {
     for (const id of [...held].reverse()) {
       const file = join(lockRoot, lockFileName(id));
       try {
-        const raw = readFileSync(file, 'utf8');
-        const meta = JSON.parse(raw);
-        if (meta.pid === process.pid) unlinkSync(file);
-      } catch {
-        // Gone, or not ours: our own lock was written whole before we held it,
-        // so an empty or partial file is another holder's, still being written.
-      }
+        // Only our own acquisition's bytes: anything else is another holder's.
+        if (readFileSync(file, 'utf8') === written.get(id)) unlinkSync(file);
+      } catch { /* gone */ }
     }
     held.length = 0;
+    written.clear();
     pruneEmptyLockRoot(lockRoot);
   };
 
@@ -152,17 +201,20 @@ export function acquireLocks(identities, opts = {}) {
       const file = join(lockRoot, lockFileName(identity));
       for (;;) {
         try {
+          const body = JSON.stringify({
+            pid: process.pid,
+            nonce: randomBytes(8).toString('hex'),
+            identity,
+            acquiredAt: new Date().toISOString(),
+          }, null, 2) + '\n';
           const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o644);
           try {
-            writeSync(fd, JSON.stringify({
-              pid: process.pid,
-              identity,
-              acquiredAt: new Date().toISOString(),
-            }, null, 2) + '\n');
+            writeSync(fd, body);
           } finally {
             closeSync(fd);
           }
           held.push(identity);
+          written.set(identity, body);
           break;
         } catch (err) {
           if (err.code === 'ENOENT') {
