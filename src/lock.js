@@ -7,18 +7,16 @@
  * Release: reverse order. No late acquisition after the first mutation.
  */
 import {
-  openSync,
-  closeSync,
-  writeSync,
   readFileSync,
   unlinkSync,
   mkdirSync,
   existsSync,
   readdirSync,
   rmdirSync,
-  constants,
+  writeFileSync,
+  linkSync,
 } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -69,6 +67,141 @@ function isPidAlive(pid) {
   }
 }
 
+/** Lock bytes whose holder is gone: parsed, with a pid, and that pid dead. */
+function holderIsDead(raw) {
+  if (raw.trim().length === 0) return false;
+  const meta = JSON.parse(raw);
+  return Number.isInteger(meta.pid) && !isPidAlive(meta.pid);
+}
+
+/** Generation of a lock: its exact bytes, unique per acquisition (pid + nonce). */
+function lockGeneration(raw) {
+  return createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * Path of the k-th steal claim on the lock generation `raw` held at `file`.
+ * Exported for tests only.
+ */
+export function stealClaimFile(file, raw, k) {
+  return `${file}.${lockGeneration(raw)}.${k}.steal`;
+}
+
+/**
+ * Create `target` holding exactly `body`, or throw (EEXIST when it exists).
+ * The body is written to a private temp file first and published by link(),
+ * so `target` is never seen empty or partial: a lock or steal claim whose
+ * writer died or stalled mid-write would otherwise have to be judged by age.
+ * The temp file is removed on every exit.
+ */
+function publishComplete(file, target, body) {
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, body, { flag: 'wx', mode: 0o644 });
+    if (readFileSync(tmp, 'utf8') !== body) {
+      const e = new Error(`Short write publishing ${target}`);
+      e.code = 'EIO';
+      throw e;
+    }
+    linkSync(tmp, target);
+  } finally {
+    try { unlinkSync(tmp); } catch { /* never created */ }
+  }
+}
+
+/** True when the thief that published `claim` is dead. */
+function claimantIsDead(claim) {
+  try {
+    return !isPidAlive(Number(readFileSync(claim, 'utf8')));
+  } catch {
+    return false; // removed meanwhile: retry later
+  }
+}
+
+/**
+ * Remove what crashed thieves left next to the lock `file`, whose current bytes
+ * are `raw` (we hold it): claims on any other generation, since a generation
+ * off the path never comes back, and temp files of dead processes.
+ */
+function sweepLeftovers(file, raw) {
+  const dir = dirname(file);
+  const base = file.slice(dir.length + 1);
+  const current = lockGeneration(raw);
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (!name.startsWith(`${base}.`)) continue;
+    const parts = name.slice(base.length + 1).split('.');
+    const garbage =
+      (parts.length === 3 && parts[2] === 'steal' && parts[0] !== current) ||
+      (parts.length === 3 && parts[2] === 'tmp' && !isPidAlive(Number(parts[0])));
+    if (garbage) {
+      try { unlinkSync(join(dir, name)); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Remove the lock at `file` when its holder is dead; true when it was removed.
+ *
+ * A lock that may be live is never moved or removed. Thieves of one lock
+ * generation (its exact bytes, unique by pid + nonce) are serialized by claim
+ * files created with O_EXCL: claim k+1 is taken only when the owner of claim k
+ * is dead, so one live thief at most works on a generation while it is on the
+ * path. Inside its claim the thief re-reads the lock and unlinks it only if
+ * the bytes are the ones it judged dead. Nobody can change the path between
+ * that re-read and the unlink: the dead holder cannot release, creators use
+ * O_EXCL, and other thieves wait for the claim. The claims are removed once
+ * the generation is off the path, since it can never come back; those a
+ * crashed thief left are swept by the next holder's release.
+ */
+function stealIfStale(file) {
+  let raw;
+  try {
+    raw = readFileSync(file, 'utf8');
+    if (!holderIsDead(raw)) return false;
+  } catch {
+    // Unreadable/partial lock, or gone: wait; do not steal.
+    return false;
+  }
+  const claims = [];
+  let own = null;
+  for (let k = 1; own === null; k++) {
+    const claim = stealClaimFile(file, raw, k);
+    try {
+      publishComplete(file, claim, String(process.pid));
+      own = claim;
+    } catch (err) {
+      if (err.code !== 'EEXIST' || !claimantIsDead(claim)) return false;
+    }
+    claims.push(claim);
+  }
+  let current = null;
+  let readable = true;
+  try { current = readFileSync(file, 'utf8'); } catch (err) { readable = err.code === 'ENOENT'; }
+  if (!readable) {
+    // Cannot tell whether the generation is still there: give up our claim only.
+    try { unlinkSync(own); } catch { /* ignore */ }
+    return false;
+  }
+  let stolen = false;
+  if (current === raw) {
+    try {
+      unlinkSync(file);
+      stolen = true;
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        try { unlinkSync(own); } catch { /* ignore */ }
+        return false;
+      }
+    }
+  }
+  for (const claim of claims) {
+    try { unlinkSync(claim); } catch { /* ignore */ }
+  }
+  return stolen;
+}
+
 /**
  * Acquire exclusive locks for the given resource identities.
  * @param {string[]} identities
@@ -87,20 +220,23 @@ export function acquireLocks(identities, opts = {}) {
 
   /** @type {string[]} */
   const held = [];
+  /** Bytes written for each held identity; a nonce makes them unique per acquisition. */
+  const written = new Map();
   const started = Date.now();
 
   const release = () => {
     for (const id of [...held].reverse()) {
       const file = join(lockRoot, lockFileName(id));
       try {
-        const raw = readFileSync(file, 'utf8');
-        const meta = JSON.parse(raw);
-        if (meta.pid === process.pid) unlinkSync(file);
-      } catch {
-        try { unlinkSync(file); } catch { /* ignore */ }
-      }
+        // Only our own acquisition's bytes: anything else is another holder's.
+        if (readFileSync(file, 'utf8') === written.get(id)) {
+          sweepLeftovers(file, written.get(id));
+          unlinkSync(file);
+        }
+      } catch { /* gone */ }
     }
     held.length = 0;
+    written.clear();
     pruneEmptyLockRoot(lockRoot);
   };
 
@@ -109,17 +245,15 @@ export function acquireLocks(identities, opts = {}) {
       const file = join(lockRoot, lockFileName(identity));
       for (;;) {
         try {
-          const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o644);
-          try {
-            writeSync(fd, JSON.stringify({
-              pid: process.pid,
-              identity,
-              acquiredAt: new Date().toISOString(),
-            }, null, 2) + '\n');
-          } finally {
-            closeSync(fd);
-          }
+          const body = JSON.stringify({
+            pid: process.pid,
+            nonce: randomBytes(8).toString('hex'),
+            identity,
+            acquiredAt: new Date().toISOString(),
+          }, null, 2) + '\n';
+          publishComplete(file, file, body);
           held.push(identity);
+          written.set(identity, body);
           break;
         } catch (err) {
           if (err.code === 'ENOENT') {
@@ -127,20 +261,9 @@ export function acquireLocks(identities, opts = {}) {
             continue;
           }
           if (err.code !== 'EEXIST') throw err;
-          // Stale lock recovery: dead PID → steal. Never unlink on parse failure
-          // alone — a concurrent holder may still be writing the lock payload.
-          try {
-            const raw = readFileSync(file, 'utf8');
-            if (raw.trim().length > 0) {
-              const meta = JSON.parse(raw);
-              if (Number.isInteger(meta.pid) && !isPidAlive(meta.pid)) {
-                unlinkSync(file);
-                continue;
-              }
-            }
-          } catch {
-            // Unreadable/partial lock: wait; do not steal.
-          }
+          // Stale lock recovery: dead PID → steal. A lock is born complete, so
+          // one that does not parse is not ours to judge: never unlink it.
+          if (stealIfStale(file)) continue;
           if (Date.now() - started > timeoutMs) {
             release();
             const e = new Error(`Timeout acquiring lock for ${identity}`);
